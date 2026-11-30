@@ -13,6 +13,8 @@ from approval_tests import _common
 import lima_backup
 import lima_action_approver
 import lima_test_packages
+import lima_test_executor
+from lima_approval_recovery import require_clean_approval_config
 from lima_test_errors import TestSetupError, TestCleanupError
 
 
@@ -47,7 +49,7 @@ class ApprovalConfigTests(unittest.TestCase):
     def test_enabled_before_launch_and_original_bytes_restored(self):
         self.executor.process_manager.launch.side_effect = lambda *args: self.assert_enabled() or True
         with _common.approval_config(self.executor):
-            self.assertTrue(_common.ensure_lima_ready(self.executor))
+            self.assertTrue(_common.ensure_approval_lima_ready(self.executor))
             self.assertEqual(json.loads(self.config.read_text())['other'], 'preserve')
         self.executor.process_manager.launch.assert_called_once()
         self.assertEqual(self.config.read_bytes(), self.original)
@@ -89,7 +91,7 @@ class ApprovalConfigTests(unittest.TestCase):
         self.executor.process_manager.launch.side_effect = launch
         with self.assertRaisesRegex(RuntimeError, 'SETUP FAILED'):
             with _common.approval_config(self.executor):
-                _common.ensure_lima_ready(self.executor)
+                _common.ensure_approval_lima_ready(self.executor)
         self.executor.process_manager.refocus.assert_not_called()
         self.assertEqual(self.config.read_bytes(), self.original)
 
@@ -99,6 +101,97 @@ class ApprovalConfigTests(unittest.TestCase):
             with _common.approval_config(self.executor):
                 self.fail('Scenario must not start')
         self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_incomplete_snapshot_never_becomes_a_recovery_backup(self):
+        real_open = Path.open
+        for failure in ('write', 'flush', 'fsync', 'verify', 'rename'):
+            with self.subTest(failure=failure):
+                def open_snapshot(path, mode='r', *args, **kwargs):
+                    handle = real_open(path, mode, *args, **kwargs)
+                    if mode != 'wb' or '.lima-approval-staging-' not in str(path):
+                        return handle
+                    wrapper = Mock(wraps=handle)
+                    wrapper.__enter__ = Mock(return_value=wrapper)
+                    wrapper.__exit__ = Mock(side_effect=lambda *args: handle.close())
+                    if failure == 'write':
+                        def partial_write(data):
+                            handle.write(data[:10])
+                            raise OSError('disk full')
+                        wrapper.write.side_effect = partial_write
+                    elif failure == 'flush':
+                        wrapper.flush.side_effect = OSError('flush failed')
+                    return wrapper
+
+                with patch.object(Path, 'open', open_snapshot), \
+                     patch.object(_common.os, 'fsync', side_effect=OSError('fsync failed')
+                                  if failure == 'fsync' else None), \
+                     patch.object(Path, 'read_bytes', return_value=b'corrupt') if failure == 'verify' else nullcontext(), \
+                     patch.object(_common.os, 'rename', side_effect=OSError('rename failed')) if failure == 'rename' else nullcontext(), \
+                     patch.object(_common, 'seed_config') as seed:
+                    with self.assertRaises(TestSetupError):
+                        with _common.approval_config(self.executor):
+                            self.fail('Scenario must not start')
+                    seed.assert_not_called()
+                self.assertEqual(self.config.read_bytes(), self.original)
+                self.assertEqual(list(self.config.parent.iterdir()), [self.config])
+                # No stale recovery marker blocks the next clean invocation.
+                with _common.approval_config(self.executor):
+                    self.assert_enabled()
+
+    def test_only_verified_snapshot_is_published_before_seeding(self):
+        def seed(executor, **settings):
+            recovery = self.config.parent / '.lima-approval-backup'
+            self.assertEqual((recovery / 'config.json').read_bytes(), self.original)
+            self.assertTrue((recovery / 'snapshot-ready').is_file())
+            lima_backup.seed_config(executor, **settings)
+        with patch.object(_common, 'seed_config', side_effect=seed):
+            with _common.approval_config(self.executor):
+                self.assert_enabled()
+
+    def test_unverified_legacy_backup_never_recommends_overwriting_live_config(self):
+        recovery = self.config.parent / '.lima-approval-backup'
+        recovery.mkdir()
+        (recovery / 'config.json').write_bytes(self.original[:10])
+        with self.assertRaisesRegex(TestCleanupError, 'Do not copy it over the live config'):
+            require_clean_approval_config(self.executor.process_manager.install_path)
+
+    def test_recovery_blocks_entire_run_before_launch_or_sweeps(self):
+        (self.config.parent / '.lima-approval-backup').mkdir()
+        executor = lima_test_executor.LimaTestExecutor()
+        executor.process_manager = self.executor.process_manager
+        executor.action_approver = Mock()
+        with patch.object(lima_test_executor, 'minimize_all_other_windows'), \
+             patch.object(lima_test_executor, 'pyautogui', Mock(size=Mock(return_value=(100, 100)))), \
+             patch.object(lima_test_executor, 'initialize_openrouter_api_key', return_value=True), \
+             patch.object(executor, '_test_lima_discovery', return_value=True), \
+             patch.object(executor, '_test_lima_launch') as launch, \
+             patch.object(executor, '_test_no_console_window') as first_check, \
+             patch.object(executor, '_test_settings_file_persistence') as persistence, \
+             patch.object(executor, '_test_all_tools') as tools, \
+             patch.object(executor, '_test_all_voices') as voices, \
+             patch.object(executor, '_test_all_models') as models, \
+             patch.object(executor, '_test_all_packages') as packages, \
+             patch.object(executor, '_msgbox'), \
+             patch.object(executor, 'print_summary'):
+            self.assertFalse(executor.run_tests())
+        for operation in (launch, first_check, persistence, tools, voices, models, packages):
+            operation.assert_not_called()
+        executor.action_approver.stop.assert_called_once()
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_shared_readiness_accepts_normal_config_for_feature_and_ai_tests(self):
+        from feature_tests import _common as features
+        from ai_tool_tests import _common as ai_tools
+        for settings in ({'ask_before_every_action': False}, {}):
+            for readiness in (features.ensure_lima_ready, ai_tools.ensure_lima_ready):
+                with self.subTest(settings=settings, readiness=readiness):
+                    self.config.write_text(json.dumps(settings))
+                    self.assertTrue(readiness(self.executor))
+
+    def test_approval_readiness_rejects_normal_config_before_launch(self):
+        with self.assertRaises(TestSetupError):
+            _common.ensure_approval_lima_ready(self.executor)
+        self.executor.process_manager.launch.assert_not_called()
 
     def test_restore_failure_is_not_a_pass(self):
         with patch.object(lima_backup.FileBackup, 'restore', return_value=(False, 'locked')):

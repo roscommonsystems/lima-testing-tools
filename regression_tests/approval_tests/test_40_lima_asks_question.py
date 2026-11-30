@@ -147,7 +147,7 @@ def _run_case(executor):
     Returns:
         (status, message) for one result line.
     """
-    if not _common.ensure_lima_ready(executor):
+    if not _common.ensure_approval_lima_ready(executor):
         return TEST_FAILED, "LIMA was not running with its window ready, so the test could not run"
 
     _common.close_apps(NOTEPAD_PROCESSES, NOTEPAD_WINDOW_KEYWORDS)

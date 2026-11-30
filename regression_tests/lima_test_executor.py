@@ -19,6 +19,7 @@ from lima_settings_tests import run_settings_hotkey_reconfigure_test
 from lima_model_tests import run_all_model_tests
 from lima_action_approver import ActionApprover, set_action_approver
 from lima_test_packages import run_test_package
+from lima_approval_recovery import require_clean_approval_config
 
 # The test packages, run in this order after the sweeps: (package folder, banner, area the
 # results are filed under in the report). Each is a folder of test_*.py modules found by
@@ -121,6 +122,9 @@ class LimaTestExecutor:
                 self.reporter.finalize_results()
                 self._msgbox("LIMA Tests Aborted", "LIMA executable not found.\n\nCheck that LIMA Desktop is installed.", error=True)
                 return False
+
+            # Stop before launching LIMA or running any sweeps on contaminated settings.
+            require_clean_approval_config(self.process_manager.install_path)
 
             # Which kind of build this is decides what some checks expect (console, logs).
             build_type = get_build_type(self.process_manager.install_path)

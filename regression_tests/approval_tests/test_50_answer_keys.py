@@ -153,7 +153,7 @@ def _relaunch_lima(executor):
     # a QSharedMemory guard (lima.py), and a leftover would make the new launch report
     # "LIMA Is Already Running" and exit without a window.
     time.sleep(SLEEP_B)
-    if not _common.ensure_lima_ready(executor):
+    if not _common.ensure_approval_lima_ready(executor):
         return ("A fresh LIMA did not start with its window ready, so this case could not run "
                 "in a new conversation")
     return None

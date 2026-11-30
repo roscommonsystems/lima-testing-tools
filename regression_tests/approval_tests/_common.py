@@ -11,6 +11,7 @@ import time
 import ctypes
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -27,6 +28,7 @@ from lima_action_approver import (
 )
 from lima_backup import backup_data, close_lima_and_restore, seed_config
 from lima_test_errors import TestSetupError, TestCleanupError
+from lima_approval_recovery import approval_recovery_path, require_clean_approval_config
 
 
 # --------------------------------------------------------------------------------------
@@ -86,24 +88,30 @@ def approval_config(executor, answer_hotkeys=False):
     """
     if not executor.process_manager.install_path:
         raise TestSetupError("SETUP FAILED: LIMA's install path is unknown")
-    recovery = Path(executor.process_manager.install_path, "data", ".lima-approval-backup")
-    if recovery.exists():
-        raise TestCleanupError(
-            f"CLEANUP FAILED: unresolved approval config backup at {recovery}. "
-            "Close LIMA and restore config.json from this directory (or delete the live "
-            "config if config-was-missing exists), then remove the backup directory.")
+    recovery = approval_recovery_path(executor.process_manager.install_path)
+    require_clean_approval_config(executor.process_manager.install_path)
     try:
         close_error = executor.process_manager.close()
         if close_error:
             raise TestSetupError(f"SETUP FAILED: could not close LIMA before config backup: {close_error}")
         backup = backup_data(executor, "config.json")
-        recovery.mkdir(parents=True)
         original = backup.backups[0]
-        snapshot = recovery / ("config.json" if original.existed else "config-was-missing")
-        with snapshot.open("wb") as handle:
-            handle.write(original.original)
-            handle.flush()
-            os.fsync(handle.fileno())
+        recovery.parent.mkdir(parents=True, exist_ok=True)
+        # Publish the directory only after a complete, flushed, verified snapshot exists.
+        # A failed write/flush/rename removes staging without touching the live config.
+        with tempfile.TemporaryDirectory(dir=recovery.parent,
+                                         prefix=".lima-approval-staging-") as temporary:
+            staging = Path(temporary)
+            snapshot = staging / ("config.json" if original.existed else "config-was-missing")
+            with snapshot.open("wb") as handle:
+                if handle.write(original.original) != len(original.original):
+                    raise OSError("incomplete approval config backup write")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if snapshot.read_bytes() != original.original:
+                raise OSError("approval config backup does not match the original")
+            (staging / "snapshot-ready").touch()
+            os.rename(staging, recovery)
     except TestSetupError:
         raise
     except Exception as error:
@@ -128,7 +136,13 @@ def approval_config(executor, answer_hotkeys=False):
                 f"Original config backup retained at {recovery}; stop testing until restored.") from error
 
 
-def ensure_lima_ready(executor):
+def ensure_approval_lima_ready(executor):
+    """Require approval mode both before launch and before accepting instructions."""
+    _require_approval_config(executor)
+    return ensure_lima_ready(executor, _after_launch=lambda: _require_approval_config(executor))
+
+
+def ensure_lima_ready(executor, *, _after_launch=None):
     """
     Make sure LIMA is running, focused, and ready to take an instruction.
 
@@ -140,7 +154,6 @@ def ensure_lima_ready(executor):
     Returns:
         bool: True when LIMA's window is ready.
     """
-    _require_approval_config(executor)
     process_manager = executor.process_manager
     if not process_manager.is_running():
         if not process_manager.exe_full_path:
@@ -154,7 +167,8 @@ def ensure_lima_ready(executor):
             return False
         time.sleep(SLEEP_C)
 
-    _require_approval_config(executor)
+    if _after_launch is not None:
+        _after_launch()
     if not process_manager.refocus(timeout=15):
         print("  ! Could not focus LIMA's window")
         return False

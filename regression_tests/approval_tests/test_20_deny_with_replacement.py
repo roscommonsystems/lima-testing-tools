@@ -97,7 +97,7 @@ def _abandon_question(question):
 
 def _run_case(executor):
     """Do the scenario; return (passed, message)."""
-    if not _common.ensure_lima_ready(executor):
+    if not _common.ensure_approval_lima_ready(executor):
         return False, "LIMA was not running with its window ready, so the test could not run"
 
     # Both apps must be closed first: Notepad so it can't be mistaken for the denied action
