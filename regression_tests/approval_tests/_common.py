@@ -59,7 +59,8 @@ def _test_answer_hotkeys(executor):
         and set(str(value.get("modifier", "")).lower().split("+")) == {"ctrl", "alt", "shift"}
     }
     bindings = []
-    for number in (11, 12, 9, 10, 13, 14):
+    # LIMA's hotkey manager supports function keys F1 through F12 only.
+    for number in (11, 12, 9, 10, 8, 7, 6, 5, 4, 3, 2, 1):
         key = f"f{number}"
         if key in reserved:
             continue
@@ -93,7 +94,7 @@ def approval_config(executor, answer_hotkeys=False):
     try:
         close_error = executor.process_manager.close()
         if close_error:
-            raise TestSetupError(f"SETUP FAILED: could not close LIMA before config backup: {close_error}")
+            raise TestCleanupError(f"CLEANUP FAILED: could not close LIMA before config backup: {close_error}")
         backup = backup_data(executor, "config.json")
         original = backup.backups[0]
         recovery.parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +122,8 @@ def approval_config(executor, answer_hotkeys=False):
             settings = _test_answer_hotkeys(executor) if answer_hotkeys else {}
             seed_config(executor, ask_before_every_action=True, **settings)
             _require_approval_config(executor)
+        except TestCleanupError:
+            raise
         except Exception as error:
             raise TestSetupError(f"SETUP FAILED: approval config: {error}") from error
         yield
@@ -160,7 +163,9 @@ def ensure_lima_ready(executor, *, _after_launch=None):
             print("  ! LIMA executable path is unknown — cannot launch it")
             return False
         print("  Launching LIMA...")
-        process_manager.close()
+        close_error = process_manager.close()
+        if close_error:
+            raise TestCleanupError(f"CLEANUP FAILED: could not close LIMA before launch: {close_error}")
         if not process_manager.launch(process_manager.exe_full_path,
                                       process_manager.install_path):
             print("  ! LIMA did not start")

@@ -223,6 +223,12 @@ def _attempt(executor, unit):
         close_error = executor.process_manager.close()
         if close_error:
             recorder.add_error(close_error)
+            recorder.setup_error = TestCleanupError(
+                f"CLEANUP FAILED: could not close LIMA after {unit.name}: {close_error}")
+            if recorder.results:
+                recorder.fail_all(str(recorder.setup_error))
+            else:
+                recorder.add_test_result(unit.name, TEST_FAILED, str(recorder.setup_error))
         time.sleep(SLEEP_B)
 
     if not recorder.results:

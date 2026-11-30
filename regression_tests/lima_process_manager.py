@@ -37,21 +37,29 @@ class LimaProcessManager:
 
         Returns:
             str or None: Error message if close failed, None on success.
+
+        Retains process tracking on failure, including a timeout after kill().
         """
-        error_message = None
-        if self.process and self.is_running():
+        if self.process is not None:
             try:
-                self.process.terminate()
-                try:
-                    self.process.wait(timeout=5)
-                except psutil.TimeoutExpired:
-                    self.process.kill()
+                # Query directly: is_running() treats AccessDenied as False, which
+                # cannot establish that it is safe to discard this process handle.
+                if self.process.is_running():
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=5)
+                    except psutil.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+            except psutil.NoSuchProcess:
+                pass
             except Exception as error:
-                error_message = f"Note: Issue closing LIMA: {str(error)}"
+                # Keep tracking so a later shutdown can retry the same process.
+                return f"Note: Issue closing LIMA: {str(error)}"
 
         self.process = None
         self.pid = None
-        return error_message
+        return None
 
     def _terminate_stale_instances(self, exe_path):
         """Kill any pre-existing LIMA processes for ``exe_path``.

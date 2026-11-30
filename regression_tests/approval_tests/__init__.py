@@ -6,8 +6,10 @@ answer (buttons, Y/N keys, the Ctrl+Alt+Y/N hotkeys).
 
 Each module enables ``ask_before_every_action`` before launching LIMA, so opening Notepad
 is gated even when navigation normally runs without approval. The original config is
-restored after the module, including failures. Setup failures are not retried. Restore
-failures stop the whole run and retain the original in data/.lima-approval-backup; the suite
+restored after the module, including failures. Setup failures are not retried. Shutdown
+failures stop the run; config is never changed while shutdown is unconfirmed, and the process
+manager retains its handle for another shutdown attempt. Restore failures also stop the run
+and retain the original in data/.lima-approval-backup; the suite
 checks for that directory immediately after installation discovery, before launch or sweeps.
 Snapshots are flushed and verified before the recovery directory is published. To recover
 when snapshot-ready exists, close LIMA, copy its backed-up

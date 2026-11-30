@@ -97,10 +97,68 @@ class ApprovalConfigTests(unittest.TestCase):
 
     def test_close_failure_prevents_config_changes(self):
         self.executor.process_manager.close.return_value = 'still running'
-        with self.assertRaisesRegex(RuntimeError, 'SETUP FAILED'):
+        with self.assertRaisesRegex(TestCleanupError, 'CLEANUP FAILED'):
             with _common.approval_config(self.executor):
                 self.fail('Scenario must not start')
         self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_failed_shutdown_stops_following_tests_with_real_process_manager(self):
+        from lima_process_manager import LimaProcessManager
+        manager = LimaProcessManager()
+        manager.install_path = self.executor.process_manager.install_path
+        old_process = Mock(pid=123)
+        old_process.is_running.return_value = True
+        old_process.terminate.side_effect = OSError('termination denied')
+        manager.process, manager.pid = old_process, 123
+        self.executor.process_manager = manager
+        following = Mock()
+        def run(executor):
+            with _common.approval_config(executor):
+                self.fail('Must not enter scenario while old LIMA is running')
+        with self.assertRaisesRegex(TestCleanupError, 'closing LIMA'):
+            self.run_package(run, following)
+        following.assert_not_called()
+        self.assertIs(manager.process, old_process)
+        self.assertEqual(manager.pid, 123)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse(self.executor.add_test_result.call_args.kwargs['retried'])
+
+    def test_seed_shutdown_failure_never_writes_config_and_stops_run(self):
+        import itertools
+        self.executor.process_manager.close.side_effect = itertools.chain(
+            [None, 'still running'], itertools.repeat(None))
+        following = Mock()
+        def run(executor):
+            with _common.approval_config(executor):
+                self.fail('Scenario must not start')
+        with patch.object(lima_backup, 'read_config') as read, self.assertRaises(TestCleanupError):
+            self.run_package(run, following)
+        read.assert_not_called()
+        following.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_failed_shutdown_during_restore_keeps_backup_and_does_not_write(self):
+        with patch.object(lima_backup.FileBackup, 'restore') as restore:
+            with self.assertRaisesRegex(TestCleanupError, 'still running'):
+                with _common.approval_config(self.executor):
+                    seeded = self.config.read_bytes()
+                    self.executor.process_manager.close.return_value = 'still running'
+            restore.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), seeded)
+        recovery = self.config.parent / '.lima-approval-backup'
+        self.assertEqual((recovery / 'config.json').read_bytes(), self.original)
+
+    def test_package_cleanup_shutdown_failure_stops_retry_and_following_tests(self):
+        following = Mock()
+        self.executor.process_manager.close.return_value = 'still running'
+        def run(executor):
+            executor.add_test_result('scenario', 'PASSED', 'worked')
+        with self.assertRaises(TestCleanupError):
+            self.run_package(run, following)
+        following.assert_not_called()
+        result = self.executor.add_test_result.call_args
+        self.assertEqual(result.args[1], 'FAILED')
+        self.assertFalse(result.kwargs['retried'])
 
     def test_incomplete_snapshot_never_becomes_a_recovery_backup(self):
         real_open = Path.open
@@ -308,6 +366,22 @@ class ApprovalConfigTests(unittest.TestCase):
         self.assertEqual(bindings['approve_action_hotkey']['key'], 'f12')
         self.assertEqual(bindings['deny_action_hotkey']['key'], 'f9')
         self.assertEqual(self.user32.UnregisterHotKey.call_count, 2)
+
+    def test_first_four_occupied_uses_supported_fallback_keys(self):
+        self.user32.RegisterHotKey.side_effect = [False] * 4 + [True, True]
+        with patch.object(_common.ctypes, 'get_last_error', return_value=1409):
+            bindings = _common._test_answer_hotkeys(self.executor)
+        self.assertEqual(bindings['approve_action_hotkey']['key'], 'f8')
+        self.assertEqual(bindings['deny_action_hotkey']['key'], 'f7')
+        self.assertEqual(self.user32.UnregisterHotKey.call_count, 2)
+
+    def test_exhaustion_never_probes_unsupported_function_keys(self):
+        self.user32.RegisterHotKey.return_value = False
+        with patch.object(_common.ctypes, 'get_last_error', return_value=1409):
+            with self.assertRaises(TestSetupError):
+                _common._test_answer_hotkeys(self.executor)
+        probed = [call.args[3] for call in self.user32.RegisterHotKey.call_args_list]
+        self.assertEqual(set(probed), set(range(0x70, 0x7C)))
 
     def test_all_bindings_occupied_fails_setup_and_restores_config(self):
         self.user32.RegisterHotKey.return_value = False
