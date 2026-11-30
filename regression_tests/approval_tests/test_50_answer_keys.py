@@ -142,13 +142,19 @@ def _relaunch_lima(executor):
 
     Returns:
         str: a failure message when a fresh LIMA did not come up, otherwise None.
+
+    Raises:
+        TestCleanupError: shutdown failed; stop before reusing the old conversation.
     """
     process_manager = executor.process_manager
     if not process_manager.exe_full_path:
         return "LIMA's executable path is unknown, so a fresh LIMA could not be launched"
 
     print("  Closing LIMA to start this case in a new conversation...")
-    process_manager.close()
+    close_error = process_manager.close()
+    if close_error:
+        raise _common.TestCleanupError(
+            f"CLEANUP FAILED: could not close LIMA before keyboard-case relaunch: {close_error}")
     # Let the old instance go before the next one starts: LIMA enforces a single instance with
     # a QSharedMemory guard (lima.py), and a leftover would make the new launch report
     # "LIMA Is Already Running" and exit without a window.

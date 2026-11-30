@@ -137,6 +137,37 @@ class ApprovalConfigTests(unittest.TestCase):
         following.assert_not_called()
         self.assertEqual(self.config.read_bytes(), self.original)
 
+    def test_keyboard_relaunch_shutdown_failure_never_refocuses_old_lima(self):
+        from lima_process_manager import LimaProcessManager
+        from approval_tests import test_50_answer_keys as keys
+        manager = LimaProcessManager()
+        manager.install_path = self.executor.process_manager.install_path
+        manager.exe_full_path = 'LIMA.exe'
+        old_process = Mock(pid=123)
+        old_process.is_running.return_value = True
+        old_process.terminate.side_effect = OSError('termination denied')
+        manager.process, manager.pid = old_process, 123
+        manager.launch = Mock(return_value=True)
+        manager.refocus = Mock(return_value=True)
+        self.executor.process_manager = manager
+        self.config.write_text(json.dumps({'ask_before_every_action': True}))
+        with patch.object(_common, 'ensure_approval_lima_ready',
+                          wraps=_common.ensure_approval_lima_ready) as readiness:
+            with self.assertRaisesRegex(TestCleanupError, 'termination denied'):
+                keys._relaunch_lima(self.executor)
+            readiness.assert_not_called()
+        manager.launch.assert_not_called()
+        manager.refocus.assert_not_called()
+        self.assertIs(manager.process, old_process)
+        self.assertEqual(manager.pid, 123)
+
+    def test_keyboard_relaunch_success_starts_a_new_lima(self):
+        from approval_tests import test_50_answer_keys as keys
+        self.config.write_text(json.dumps({'ask_before_every_action': True}))
+        self.assertIsNone(keys._relaunch_lima(self.executor))
+        self.executor.process_manager.launch.assert_called_once()
+        self.executor.process_manager.refocus.assert_called_once()
+
     def test_failed_shutdown_during_restore_keeps_backup_and_does_not_write(self):
         with patch.object(lima_backup.FileBackup, 'restore') as restore:
             with self.assertRaisesRegex(TestCleanupError, 'still running'):
