@@ -31,6 +31,7 @@ import tempfile
 import time
 
 from lima_test_utils import SLEEP_A, SLEEP_B
+from lima_test_errors import TestCleanupError
 
 # Prefix of the temporary files and folders made here, so a leftover is easy to recognise.
 BACKUP_PREFIX = ".lima-test-backup-"
@@ -208,7 +209,7 @@ def close_lima_and_restore(executor, data_backup):
     note = ""
     close_error = executor.process_manager.close()
     if close_error:
-        note += f" {close_error}"
+        return f" CLEANUP FAILED: {close_error}; data was not restored because LIMA may still be running."
     # LIMA writes on its way out (the active conversation); let that finish before restoring.
     time.sleep(SLEEP_A)
     if data_backup is None:
@@ -244,7 +245,7 @@ def seed_config(executor, **settings):
     """
     close_error = executor.process_manager.close()
     if close_error:
-        print(f"  ! {close_error}")
+        raise TestCleanupError(f"CLEANUP FAILED: could not close LIMA before seeding config: {close_error}")
     time.sleep(SLEEP_B)
     config = read_config(executor)
     config.update(settings)

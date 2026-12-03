@@ -8,6 +8,12 @@ keys and hotkeys) can be added as one new file each without touching this one.
 """
 
 import time
+import ctypes
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from contextlib import contextmanager
 
 import psutil
 import pyautogui
@@ -18,14 +24,128 @@ from lima_test_utils import (
 )
 from lima_action_approver import (
     dismiss_pending_approvals, find_action_prompts, find_replacement_prompt,
+    read_lima_config,
 )
+from lima_backup import backup_data, close_lima_and_restore, seed_config
+from lima_test_errors import TestSetupError, TestCleanupError
+from lima_approval_recovery import approval_recovery_path, require_clean_approval_config
 
 
 # --------------------------------------------------------------------------------------
 # LIMA
 # --------------------------------------------------------------------------------------
 
-def ensure_lima_ready(executor):
+def _require_approval_config(executor):
+    config = read_lima_config(executor.process_manager.install_path)
+    if config.get("ask_before_every_action") is not True:
+        raise TestSetupError(
+            "SETUP FAILED: approval tests require ask_before_every_action=true in "
+            "LIMA's config.json; opening a program otherwise runs without approval.")
+
+
+def _test_answer_hotkeys(executor):
+    """Find two unoccupied test bindings without changing any desktop shortcuts.
+
+    NVDA's desktop shortcut commonly reserves Ctrl+Alt+N even while NVDA is closed.
+    Probe temporary function-key bindings with Windows, releasing each probe immediately.
+    The surrounding approval_config backup restores the user's bindings after the test.
+    """
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    config = read_lima_config(executor.process_manager.install_path)
+    reserved = {
+        str(value.get("key", "")).lower()
+        for name, value in config.items()
+        if name.endswith("_hotkey") and isinstance(value, dict)
+        and set(str(value.get("modifier", "")).lower().split("+")) == {"ctrl", "alt", "shift"}
+    }
+    bindings = []
+    # LIMA's hotkey manager supports function keys F1 through F12 only.
+    for number in (11, 12, 9, 10, 8, 7, 6, 5, 4, 3, 2, 1):
+        key = f"f{number}"
+        if key in reserved:
+            continue
+        # MOD_ALT | MOD_CONTROL | MOD_SHIFT; F1 is virtual key 0x70.
+        ctypes.set_last_error(0)
+        if user32.RegisterHotKey(None, 0xB000, 0x0007, 0x70 + number - 1):
+            try:
+                bindings.append({"modifier": "ctrl+alt+shift", "key": key})
+            finally:
+                user32.UnregisterHotKey(None, 0xB000)
+        elif ctypes.get_last_error() != 1409:
+            raise TestSetupError(f"SETUP FAILED: could not probe {key}: Windows error {ctypes.get_last_error()}")
+        if len(bindings) == 2:
+            return dict(zip(("approve_action_hotkey", "deny_action_hotkey"), bindings))
+    raise TestSetupError("SETUP FAILED: no two available approval test hotkeys")
+
+
+@contextmanager
+def approval_config(executor, answer_hotkeys=False):
+    """Enable action approval before launching LIMA; restore config even after failure.
+
+    Use inside manual_approvals(), so the background approver stays paused during setup
+    and cleanup. The setting also makes the question test exercise pre-approval of an
+    otherwise gated action. Keep it enabled through the keyboard module's fresh launches.
+    With answer_hotkeys=True, also seed two available temporary answer bindings.
+    """
+    if not executor.process_manager.install_path:
+        raise TestSetupError("SETUP FAILED: LIMA's install path is unknown")
+    recovery = approval_recovery_path(executor.process_manager.install_path)
+    require_clean_approval_config(executor.process_manager.install_path)
+    try:
+        close_error = executor.process_manager.close()
+        if close_error:
+            raise TestCleanupError(f"CLEANUP FAILED: could not close LIMA before config backup: {close_error}")
+        backup = backup_data(executor, "config.json")
+        original = backup.backups[0]
+        recovery.parent.mkdir(parents=True, exist_ok=True)
+        # Publish the directory only after a complete, flushed, verified snapshot exists.
+        # A failed write/flush/rename removes staging without touching the live config.
+        with tempfile.TemporaryDirectory(dir=recovery.parent,
+                                         prefix=".lima-approval-staging-") as temporary:
+            staging = Path(temporary)
+            snapshot = staging / ("config.json" if original.existed else "config-was-missing")
+            with snapshot.open("wb") as handle:
+                if handle.write(original.original) != len(original.original):
+                    raise OSError("incomplete approval config backup write")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if snapshot.read_bytes() != original.original:
+                raise OSError("approval config backup does not match the original")
+            (staging / "snapshot-ready").touch()
+            os.rename(staging, recovery)
+    except TestSetupError:
+        raise
+    except Exception as error:
+        raise TestSetupError(f"SETUP FAILED: could not back up approval config: {error}") from error
+    try:
+        try:
+            settings = _test_answer_hotkeys(executor) if answer_hotkeys else {}
+            seed_config(executor, ask_before_every_action=True, **settings)
+            _require_approval_config(executor)
+        except TestCleanupError:
+            raise
+        except Exception as error:
+            raise TestSetupError(f"SETUP FAILED: approval config: {error}") from error
+        yield
+    finally:
+        try:
+            cleanup_note = close_lima_and_restore(executor, backup)
+            if cleanup_note:
+                raise TestCleanupError(cleanup_note)
+            shutil.rmtree(recovery)
+        except Exception as error:
+            raise TestCleanupError(
+                f"CLEANUP FAILED: approval test config restore: {error}. "
+                f"Original config backup retained at {recovery}; stop testing until restored.") from error
+
+
+def ensure_approval_lima_ready(executor):
+    """Require approval mode both before launch and before accepting instructions."""
+    _require_approval_config(executor)
+    return ensure_lima_ready(executor, _after_launch=lambda: _require_approval_config(executor))
+
+
+def ensure_lima_ready(executor, *, _after_launch=None):
     """
     Make sure LIMA is running, focused, and ready to take an instruction.
 
@@ -43,13 +163,17 @@ def ensure_lima_ready(executor):
             print("  ! LIMA executable path is unknown — cannot launch it")
             return False
         print("  Launching LIMA...")
-        process_manager.close()
+        close_error = process_manager.close()
+        if close_error:
+            raise TestCleanupError(f"CLEANUP FAILED: could not close LIMA before launch: {close_error}")
         if not process_manager.launch(process_manager.exe_full_path,
                                       process_manager.install_path):
             print("  ! LIMA did not start")
             return False
         time.sleep(SLEEP_C)
 
+    if _after_launch is not None:
+        _after_launch()
     if not process_manager.refocus(timeout=15):
         print("  ! Could not focus LIMA's window")
         return False
